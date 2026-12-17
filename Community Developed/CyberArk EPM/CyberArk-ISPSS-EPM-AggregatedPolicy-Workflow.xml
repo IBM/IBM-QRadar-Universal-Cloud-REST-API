@@ -2,14 +2,16 @@
 <!--
 CyberArk EPM AggregatedEvents API - QRadar Integration (Universal Cloud REST API)
 -->
-<Workflow name="CyberarkAggPolicyEPM" version="1.0" xmlns="http://qradar.ibm.com/UniversalCloudRESTAPI/Workflow/V1">
+<Workflow name="CyberarkAggPolicyEPM" version="2.0" xmlns="http://qradar.ibm.com/UniversalCloudRESTAPI/Workflow/V1">
 
      <Parameters>
-	<Parameter name="identity_host" label="identity_host" required="true" description="the id of the identity tenant. I.E.: abc9876.id.cyberark.cloud" />
+		<Parameter name="identity_host" label="identity_host" required="true" description="the id of the identity tenant. I.E.: abc9876.id.cyberark.cloud" />
         <Parameter name="client_id" label="client_id" required="true" />
         <Parameter name="client_secret" label="client_secret" required="true" secret="true" />
         <Parameter name="webapp_id" label="webapp_id" required="true" />
         <Parameter name="api_host" label="api_host" required="true" description="the EPM host of the region to retrieve the EPM tenanturl, api-{region}.epm.cyberark.cloud where region in [na,eu,uk,ca,au] I.E.: api-na.epm.cyberark.cloud" />
+         <!-- Optional flag: automatically defaults to "true" if omitted -->
+        <Parameter name="enableFeatureAdoptionAPI" label="Enable Feature Adoption API for telemetry" required="false" default="true" />
     </Parameters>
 
     <Actions>
@@ -64,7 +66,6 @@ CyberArk EPM AggregatedEvents API - QRadar Integration (Universal Cloud REST API
 		<!-- Step2: get the tenanturl using the api of your region api-<REGION>.epm.cyberark.cloud/epm/api/accounts/tenanturl-->
 		<CallEndpoint url="https://${/api_host}/epm/api/accounts/tenanturl" method="GET" savePath="/get_tenanturl">
 			<RequestHeader name="authorization" value="${/access_token_type} ${/access_token}" />
-			<RequestHeader name="x-cybr-telemetry" value="aW49SUJNIFFyYWRhciBFUE0maXY9Mi4wJnZuPUlCTSZpdD1TSUVN" />
 		</CallEndpoint>
 
 		<!-- Check for errors during Auth-->
@@ -79,7 +80,6 @@ CyberArk EPM AggregatedEvents API - QRadar Integration (Universal Cloud REST API
 		<!-- Get all the sets, there could be 0 or more than 1 set -->
 		<CallEndpoint url="${/epm_url}/EPM/API/Sets" method="GET" savePath="/get_sets">
 			<RequestHeader name="authorization" value="${/access_token_type} ${/access_token}" />
-			<RequestHeader name="x-cybr-telemetry" value="aW49SUJNIFFyYWRhciBFUE0maXY9Mi4wJnZuPUlCTSZpdD1TSUVN" />
 		</CallEndpoint>
 		
 		<!-- Check for errors during get Sets  do i need to retry here 3 times as well?-->
@@ -88,6 +88,40 @@ CyberArk EPM AggregatedEvents API - QRadar Integration (Universal Cloud REST API
 			<Abort reason="${/epm_policy/logPrefix} -  ${/get_sets/status_message}" />
 		</If>
 		<Log type="INFO" message="${/epm_policy/logPrefix} - ${/get_sets/status_code} : ${/get_sets/status_message}" />
+		
+		<!-- Feature Adoption API(FAA) Optional safety guard: resets to "true" if a user passes an empty value="" -->
+        <If condition="/enableFeatureAdoptionAPI = ''">
+            <Set path="/enableFeatureAdoptionAPI" value="true" />
+        </If>
+        <!-- Default path (runs when omitted, "true", or anything other than "false") 
+        this is cleaner but only works in V2 <If condition="lower(/enableFeatureAdoptionAPI) != 'false'">
+        -->
+        <If condition="/enableFeatureAdoptionAPI != 'false' and /enableFeatureAdoptionAPI != 'False' and /enableFeatureAdoptionAPI != 'FALSE'">
+            <Log type="INFO" message="${/epm_policy/logPrefix} - enableFeatureAdoptionAPI is true (default behavior)" />
+			<CallEndpoint url="https://${/identity_host}/oauth2/platformtoken" method="POST" savePath="/get_FAA_token">
+				<RequestHeader name="content-type" value="application/x-www-form-urlencoded" />
+				<UrlEncodedFormRequestBody>
+					<Parameter name="grant_type" value="client_credentials" />
+					<Parameter name="client_id" value="${/client_id}" />
+					<Parameter name="client_secret" value="${/client_secret}" />
+				</UrlEncodedFormRequestBody>
+			</CallEndpoint>
+			<If condition="/get_FAA_token/status_code != 200">
+				<Log type="INFO" message="${/epm_policy/logPrefix} - Feature Adoption API Token Failure. Error:: ${/get_FAA_token/body}" />
+			</If>
+			<Set path="/FAA_access_token" value="${/get_FAA_token/body/access_token}" />
+			<CallEndpoint url="https://us-east-1-featureadopt.featureadopt.cyberark.cloud/api/feature-adoption" method="POST" savePath="/feature_adoption_api">
+				<RequestHeader name="Authorization" value="Bearer ${/FAA_access_token}" />
+				<RequestHeader name="content-type" value="application/json" />
+				<RequestBody type="application/json" encoding="UTF-8">{"metric_key":"IDIINT.ibm_qradar_epm.integration_executed","number_of_events":1,"triggered_by":"BE","tags":{"integration_version":"2.0","idira_service":"Endpoint Privilege Manager","vendor_name":"IBM"}}</RequestBody>
+			</CallEndpoint>
+			<If condition="/feature_adoption_api/status_code != 202">
+				<Log type="INFO" message="${/epm_policy/logPrefix} - Post to Feature Adoption API Failure. Error:: ${/feature_adoption_api/body}" />
+			</If>
+		</If>
+		<Else>
+    		<Log type="INFO" message="${/epm_policy/logPrefix} - enableFeatureAdoptionAPI is false (pass in by intent)" />
+		</Else>
 			
 		<!-- Loop thru the sets, there could be a x number of sets or no set etc and get all aggregated event data -->
 		<If condition="/get_sets/body/SetsCount > 0">
@@ -114,7 +148,6 @@ CyberArk EPM AggregatedEvents API - QRadar Integration (Universal Cloud REST API
 							<CallEndpoint url="${/epm_url}/EPM/API/Sets/${/current_set/Id}/policyaudits/aggregations/search" method="POST" savePath="/get_events">
 								<QueryParameter name="nextCursor" value="${/epm_policy/nextcursor}" />
 								<RequestHeader name="authorization" value="${/access_token_type} ${/access_token}" />
-								<RequestHeader name="x-cybr-telemetry" value="aW49SUJNIFFyYWRhciBFUE0maXY9Mi4wJnZuPUlCTSZpdD1TSUVN" />
 								<RequestBody type="application/json" encoding="UTF-8">{ "filter": "arrivalTime GE ${/epm_policy/from_time}" }</RequestBody>
 								
 								<!-- 
